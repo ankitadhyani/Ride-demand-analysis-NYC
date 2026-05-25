@@ -1,0 +1,274 @@
+---
+title: "Phase 4: Causal Inference - Price Effect on Ride Demand"
+author: "Group 22"
+output: html_document
+---
+
+# 1. Research Question
+
+The main question for this phase is:
+
+**How does price affect ride demand in New York City?**
+
+This analysis is organized in two parts:
+
+1.  **Baseline price model:** estimates the overall relationship between average fare and hourly ride demand.
+2.  **EM cluster-enhanced model:** uses the demand clusters from Phase 3 to test whether price sensitivity changes across demand regimes.
+
+Because this is observational ride-share data, the estimates should be interpreted as **adjusted associations / causal-style estimates**, not as proof from a randomized experiment. This is especially important because ride-share prices may also respond to demand conditions through surge pricing.
+
+```{r setup, message=FALSE, warning=FALSE, include=FALSE}
+packages <- c("tidyverse", "lubridate", "broom", "knitr", "here", "MatchIt")
+
+for (p in packages) {
+  if (!require(p, character.only = TRUE)) {
+    install.packages(p)
+    library(p, character.only = TRUE)
+  }
+}
+```
+
+# 2. Baseline Price Effect Model
+
+This model answers:
+
+**On average, how is price related to ride demand?**
+
+The outcome variable is `ride_count`, which represents hourly ride demand.\
+The main price variable is `avg_fare`, which represents the average fare in that hour.
+
+```{r load-and-prepare-baseline-data, message=FALSE, warning=FALSE}
+rides_weather <- read_csv(here("data", "rides_weather_merged.csv"))
+
+rides_weather <- rides_weather %>%
+  mutate(
+    pickup_datetime = ymd_hms(pickup_datetime),
+    date = as.Date(pickup_datetime),
+    hour = hour(pickup_datetime),
+    day_of_week = wday(pickup_datetime, label = TRUE),
+    is_weekend = ifelse(day_of_week %in% c("Sat", "Sun"), 1, 0),
+    rain_flag = ifelse(PRCP > 0, 1, 0),
+    snow_flag = ifelse(SNOW > 0, 1, 0)
+  )
+
+# Aggregate to hourly level
+hourly_data <- rides_weather %>%
+  group_by(date, hour) %>%
+  summarise(
+    ride_count = n(),
+    avg_fare = mean(base_passenger_fare, na.rm = TRUE),
+    avg_trip_miles = mean(trip_miles, na.rm = TRUE),
+    avg_trip_time = mean(trip_time, na.rm = TRUE),
+    TAVG = first(TAVG),
+    rain_flag = first(rain_flag),
+    snow_flag = first(snow_flag),
+    is_weekend = first(is_weekend),
+    .groups = "drop"
+  ) %>%
+  drop_na(ride_count, avg_fare, hour, is_weekend, TAVG, rain_flag, snow_flag)
+
+hourly_summary <- hourly_data %>%
+  summarise(
+    total_hours = n(),
+    avg_hourly_demand = mean(ride_count),
+    mean_fare = mean(avg_fare),
+    min_fare = min(avg_fare),
+    max_fare = max(avg_fare),
+    sd_fare = sd(avg_fare)
+  )
+
+kable(hourly_summary, digits = 3, caption = "Summary of Hourly Price-Demand Data")
+```
+
+```{r baseline-plot, message=FALSE, warning=FALSE}
+# Baseline plot
+ggplot(hourly_data, aes(x = avg_fare, y = ride_count)) +
+  geom_point(alpha = 0.5) +
+  geom_smooth(method = "lm", se = TRUE) +
+  labs(
+    title = "Baseline Relationship Between Price and Ride Demand",
+    x = "Average Hourly Fare",
+    y = "Hourly Ride Count"
+  ) +
+  theme_minimal()
+```
+
+```{r baseline-price-model}
+# Baseline regression model (model estimates the relationship between price and demand while holding all other factors constant)
+baseline_price_model <- lm(
+  ride_count ~ avg_fare + hour + is_weekend + TAVG + rain_flag + snow_flag +
+    avg_trip_miles + avg_trip_time,
+  data = hourly_data
+)
+
+baseline_results <- tidy(baseline_price_model, conf.int = TRUE)
+
+baseline_price_effect <- baseline_results %>%
+  filter(term == "avg_fare")
+
+kable(baseline_price_effect, digits = 4, caption = "Baseline Price Effect on Ride Demand")
+```
+
+# 3. Propensity Score Matching (Robustness check)
+
+```{r propensity-score-matching, message=FALSE, warning=FALSE}
+
+# Create binary treatment: high-price vs low-price
+fare_median <- median(hourly_data$avg_fare, na.rm = TRUE)
+
+hourly_data <- hourly_data %>%
+  mutate(
+    high_price = ifelse(avg_fare > fare_median, 1, 0)
+  )
+
+# Propensity score matching:
+# Estimate probability of being in a high-price hour
+# based on observed confounders
+ps_model <- matchit(
+  high_price ~ hour + is_weekend + TAVG + rain_flag + snow_flag +
+    avg_trip_miles + avg_trip_time,
+  data = hourly_data,
+  method = "nearest",
+  ratio = 1,
+  distance = "logit"
+)
+
+# Check balance before and after matching
+summary(ps_model)
+
+# Extract matched dataset
+matched_data <- match.data(ps_model)
+
+# Estimate treatment effect on matched data
+matched_price_model <- lm(
+  ride_count ~ high_price,
+  data = matched_data,
+  weights = weights
+)
+
+summary(matched_price_model)
+
+matched_price_effect <- broom::tidy(matched_price_model, conf.int = TRUE) %>%
+  filter(term == "high_price")
+
+matched_price_effect
+```
+
+# 4. EM Cluster-Enhanced Price Effect Model
+
+The baseline model gives the overall price effect. However, ride demand is not the same across all hours.
+
+Phase 3 identified demand regimes using EM clustering. This section uses those cluster labels to examine whether the effect of price differs across normal and surge-like demand periods.
+
+To avoid duplicating `modelComparison.Rmd`, this file does **not** repeat the full base model, cluster model, AIC/BIC comparison, or ANOVA model comparison. Those are already handled in the model comparison file. Here, we only use the most relevant model for the causal question: the **fare-by-cluster interaction model**.
+
+```{r load-em-cluster-data, message=FALSE, warning=FALSE}
+# Load EM cluster data
+model_data_em <- read_csv(here("analysis_data", "model_data_em.csv"))
+
+model_data_em <- model_data_em %>%
+  mutate(
+    rain_flag = as.factor(rain_flag),
+    snow_flag = as.factor(snow_flag),
+    is_weekend = as.factor(is_weekend),
+    cluster = as.factor(cluster) # This is important because R should treat cluster 1,2,3,4 as categories, not continuous numbers
+  )
+
+# Cluster summary
+cluster_summary <- model_data_em %>%
+  group_by(cluster) %>%
+  summarise(
+    avg_demand = mean(ride_count, na.rm = TRUE),
+    avg_fare = mean(avg_fare, na.rm = TRUE),
+    avg_hour = mean(hour, na.rm = TRUE),
+    surge_pct = mean(surge_flag == "Surge", na.rm = TRUE), # Percentage of rows in each cluster labeled as surge
+    n = n(), # Number of observations in each cluster
+    .groups = "drop"
+  ) %>%
+  arrange(desc(avg_demand))
+
+kable(cluster_summary, digits = 3, caption = "Demand and Price Summary by EM Cluster")
+```
+
+```{r cluster-plot, message=FALSE, warning=FALSE}
+# Cluster plot
+ggplot(model_data_em, aes(x = hour, y = ride_count, color = cluster)) +
+  geom_point(alpha = 0.5) +
+  geom_smooth(se = FALSE) +
+  labs(
+    title = "Ride Demand Patterns by EM Cluster",
+    x = "Hour of Day",
+    y = "Ride Count",
+    color = "Cluster"
+  ) +
+  theme_minimal()
+```
+
+```{r em-interaction-model}
+# EM interaction model
+em_interaction_model <- lm(
+  ride_count ~ avg_fare * cluster +
+    avg_trip_miles + avg_trip_time +
+    rain_flag + snow_flag +
+    is_weekend +
+    hour_sin + hour_cos,
+  data = model_data_em
+)
+
+em_interaction_results <- tidy(em_interaction_model, conf.int = TRUE)
+
+price_interaction_effects <- em_interaction_results %>%
+  filter(term == "avg_fare" | str_detect(term, "avg_fare:cluster"))
+
+kable(price_interaction_effects, digits = 4, caption = "Cluster-Specific Price Effects")
+```
+
+# 5. Interpreting Cluster-Specific Price Effects
+
+In the interaction model, `avg_fare` represents the fare effect for the reference cluster, which is Cluster 1.\
+The interaction terms show how much the fare effect changes in the other clusters compared with Cluster 1.
+
+A negative interaction coefficient means that the price effect is more negative in that cluster, meaning demand is more price sensitive in that demand regime.
+
+```{r calculate-cluster-price-slopes}
+coef_values <- coef(em_interaction_model)
+
+cluster_price_slopes <- tibble(
+  cluster = levels(model_data_em$cluster),
+  estimated_fare_effect = NA_real_
+)
+
+cluster_price_slopes$estimated_fare_effect[cluster_price_slopes$cluster == "1"] <-
+  coef_values["avg_fare"]
+
+for (cl in levels(model_data_em$cluster)[levels(model_data_em$cluster) != "1"]) {
+  interaction_name <- paste0("avg_fare:cluster", cl)
+  cluster_price_slopes$estimated_fare_effect[cluster_price_slopes$cluster == cl] <-
+    coef_values["avg_fare"] + coef_values[interaction_name]
+}
+
+kable(cluster_price_slopes, digits = 4, caption = "Estimated Fare Effect by Cluster")
+```
+
+# 6. Final Interpretation
+
+The baseline regression model suggests that higher average fares are associated with lower hourly ride demand, even after controlling for time, weather, and trip characteristics. Specifically, a one-dollar increase in fare was associated with lower demand in the baseline specification.
+
+However, a stronger robustness check using propensity score matching found that once high-price hours were matched to observationally similar low-price hours, the estimated price effect became much smaller and statistically insignificant. This suggests that part of the baseline negative relationship may be driven by underlying hour-level conditions rather than price alone.
+
+The EM cluster-enhanced model further showed that price sensitivity is not constant across all demand regimes. Some clusters exhibited stronger negative fare effects, while others—particularly surge-like or high-demand periods—showed weaker sensitivity to price.
+
+Overall, the evidence suggests that price is negatively related to ride demand, but the magnitude of this relationship depends on demand conditions and may be partially confounded by dynamic pricing behavior.
+
+```{r save-results, message=FALSE, warning=FALSE}
+dir.create(here("causal_data"), showWarnings = FALSE)
+
+write_csv(hourly_data, here("causal_data", "baseline_hourly_price_data.csv"))
+write_csv(baseline_results, here("causal_data", "baseline_price_model_results.csv"))
+write_csv(baseline_price_effect, here("causal_data", "baseline_price_effect.csv"))
+
+write_csv(model_data_em, here("causal_data", "em_cluster_price_data.csv"))
+write_csv(em_interaction_results, here("causal_data", "em_interaction_model_results.csv"))
+write_csv(price_interaction_effects, here("causal_data", "cluster_specific_price_effects.csv"))
+write_csv(cluster_price_slopes, here("causal_data", "cluster_price_slopes.csv"))
+```

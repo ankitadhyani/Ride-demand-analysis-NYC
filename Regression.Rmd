@@ -1,0 +1,95 @@
+---
+title: "Phase 2: Statistical Analysis for NYC"
+author: "Group 22"
+output: html_document
+---
+
+### Question: What factors drive ride demand in New York City?
+
+
+```{r setup, message=FALSE, warning=FALSE, include=FALSE}
+library(tidyverse)
+library(here)
+```
+
+
+```{r}
+model_data <- read_csv(here("analysis_data", "model_data.csv"))
+colnames(model_data)
+```
+
+
+```{r}
+# Convert categorical variables to factors
+model_data$rain_flag <- as.factor(model_data$rain_flag)
+model_data$snow_flag <- as.factor(model_data$snow_flag)
+model_data$is_weekend <- as.factor(model_data$is_weekend)
+
+# Build regression model
+demand_model <- lm(
+  ride_count ~ avg_fare + avg_trip_miles + avg_trip_time +
+    rain_flag + snow_flag +
+    is_weekend +
+    hour_sin + hour_cos,
+  data = model_data
+)
+
+summary(demand_model)
+```
+
+
+```{r}
+# Plot: average demand by hour
+ggplot(model_data, aes(x = hour, y = ride_count)) +
+  stat_summary(fun = mean, geom = "line") +
+  labs(
+    title = "Average Ride Demand by Hour",
+    x = "Hour of Day",
+    y = "Average Ride Count"
+  ) +
+  theme_minimal()
+
+# Plot: weekend vs weekday
+ggplot(model_data, aes(x = is_weekend, y = ride_count, fill = is_weekend)) +
+  geom_boxplot(alpha = 0.7) +
+  labs(
+    title = "Ride Demand: Weekend vs Weekday",
+    x = "Weekend (0 = Weekday, 1 = Weekend)",
+    y = "Ride Count"
+  ) +
+  theme_minimal() +
+  scale_fill_manual(values = c("skyblue", "orange"))
+
+# Plot: rain vs no rain
+ggplot(model_data, aes(x = rain_flag, y = ride_count, fill = rain_flag)) +
+  geom_boxplot(alpha = 0.7) +
+  labs(
+    title = "Ride Demand: Rain vs No Rain",
+    x = "Rain Condition",
+    y = "Ride Count"
+  ) +
+  theme_minimal() +
+  scale_fill_brewer(palette = "Blues")
+
+# Plot: snow vs no snow
+ggplot(model_data, aes(x = snow_flag, y = ride_count, fill = snow_flag)) +
+  geom_boxplot(alpha = 0.7) +
+  labs(
+    title = "Ride Demand: Snow vs No Snow",
+    x = "Snow Condition",
+    y = "Ride Count"
+  ) +
+  theme_minimal() +
+  scale_fill_brewer(palette = "Greys")
+
+# Plot: fare vs ride demand
+ggplot(model_data, aes(x = avg_fare, y = ride_count)) +
+  geom_point(alpha = 0.3, color = "red") +
+  geom_smooth(method = "lm", color = "black") +
+  labs(
+    title = "Relationship Between Fare and Ride Demand",
+    x = "Average Fare",
+    y = "Ride Count"
+  ) +
+  theme_minimal()
+```

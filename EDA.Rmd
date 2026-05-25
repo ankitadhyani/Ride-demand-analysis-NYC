@@ -1,0 +1,342 @@
+---
+title: "Phase 1.2: Exploratory Data Analysis"
+author: "Group 22"
+output: html_document
+---
+
+```{r setup, message=FALSE, warning=FALSE, include=FALSE}
+# Required Libraries
+packages <- c("tidyverse", "lubridate", "zoo")
+
+for (p in packages) {
+  if (!require(p, character.only = TRUE)) {
+    install.packages(p)
+    library(p, character.only = TRUE)
+  }
+}
+
+set.seed(123)
+```
+
+```{r}
+## EDA (Data cleaning)
+# Load merged ride + weather dataset created in cleaning.Rmd
+rides_weather <- read_csv("data/rides_weather_merged.csv")
+
+# Convert pickup_datetime back to datetime if needed
+rides_weather <- rides_weather %>%
+  mutate(
+    pickup_datetime = ymd_hms(pickup_datetime),
+    DATE = as.Date(DATE)
+  )
+
+# Take sample for EDA (sample 1 million rows)
+sample_data <- rides_weather %>%
+  sample_n(min(1000000, nrow(rides_weather)))
+
+# Basic Feature Engineering 
+sample_data <- sample_data %>%
+  mutate(
+    hour = hour(pickup_datetime), 
+    day = as.Date(pickup_datetime),
+    day_of_week = wday(pickup_datetime, label = TRUE),
+    is_weekend = ifelse(day_of_week %in% c("Sat", "Sun"), 1, 0),
+    rain_flag = ifelse(PRCP > 0, "Rain", "No_Rain"),
+    snow_flag = ifelse(SNOW > 0, "Snow", "No_Snow")
+  )
+
+# Summary statistics
+print("Summary Statistics of sample data is")
+summary(sample_data[, c("trip_miles", "trip_time", "base_passenger_fare")])
+
+# Daily Demand (group data by day and counts rides per day)
+daily_rides <- sample_data %>%
+  group_by(day) %>%
+  summarise(ride_count = n(), .groups = "drop")
+summary(daily_rides$ride_count)
+
+# Daily ride distribution
+ggplot(daily_rides, aes(x = ride_count)) +
+  geom_histogram(bins = 30, fill = "skyblue") +
+  labs(title = "Daily ride demand distribution")
+
+# Demand vs Price
+price_demand <- sample_data %>%
+  mutate(fare_bin = cut(base_passenger_fare, breaks = seq(0, 50, 5))) %>%
+  group_by(fare_bin) %>%
+  summarise(ride_count = n(), .groups = "drop")
+
+#  Weather Impact Analysis
+# Rain impact (compare demand and fare behavior between rainy and non-rainy conditions)
+rain_summary <- sample_data %>%
+  group_by(day, rain_flag) %>%
+  summarise(
+    ride_count = n(),
+    avg_trip_time = mean(trip_time),
+    avg_fare = mean(base_passenger_fare),
+    .groups = "drop"
+  ) %>%
+  group_by(rain_flag) %>%
+  summarise(
+    avg_daily_rides = mean(ride_count),
+    avg_trip_time = mean(avg_trip_time),
+    avg_fare = mean(avg_fare),
+    .groups = "drop"
+  )
+
+# Snow impact (compare demand and fares during snow vs no snow)
+snow_summary <- sample_data %>%
+  group_by(day, snow_flag) %>%
+  summarise(
+    ride_count = n(),
+    avg_trip_time = mean(trip_time),
+    avg_fare = mean(base_passenger_fare),
+    .groups = "drop"
+  ) %>%
+  group_by(snow_flag) %>%
+  summarise(
+    avg_daily_rides = mean(ride_count),
+    avg_trip_time = mean(avg_trip_time),
+    avg_fare = mean(avg_fare),
+    .groups = "drop"
+  )
+
+# Correlation matrix on trip-level sample
+numeric_vars <- sample_data %>%
+  select(trip_miles, trip_time, base_passenger_fare, TAVG, PRCP, SNOW)
+cor_matrix <- cor(numeric_vars, use = "complete.obs")
+
+print("Correlation Matrix")
+print(cor_matrix)
+
+# Boxplots after cleaning
+ggplot(sample_data, aes(y = trip_miles)) + geom_boxplot() + labs(title="Trip Distance (miles)")
+
+ggplot(sample_data, aes(y = trip_time)) + geom_boxplot() + labs(title="Trip Time (seconds)")
+
+ggplot(sample_data, aes(y = base_passenger_fare)) + geom_boxplot() + labs(title="Fare ($)")
+```
+
+```{r}
+## Feature Engineering
+sample_data <- sample_data %>%
+  mutate(
+    hour = hour(pickup_datetime),
+    day = as.Date(pickup_datetime),
+    day_of_week = wday(pickup_datetime, label = TRUE),
+    is_weekend = ifelse(day_of_week %in% c("Sat", "Sun"), 1, 0),
+    month = month(pickup_datetime),
+    day_of_month = day(pickup_datetime),
+    hour_sin = sin(2 * pi * hour / 24),
+    hour_cos = cos(2 * pi * hour / 24)
+  )
+
+# Holiday Flag
+nyc_holidays <- as.Date(c("2026-01-01","2026-07-04","2026-12-25"))
+sample_data <- sample_data %>%
+  mutate(is_holiday = ifelse(day %in% nyc_holidays, 1, 0))
+
+# Weather Feature handling
+sample_data <- sample_data %>%
+  mutate(
+    PRCP = replace_na(PRCP, 0),
+    SNOW = replace_na(SNOW, 0),
+    TAVG = replace_na(TAVG, mean(TAVG, na.rm = TRUE)),
+    rain_flag = ifelse(PRCP > 0, "Rain", "No_Rain"),
+    snow_flag = ifelse(SNOW > 0, "Snow", "No_Snow")
+  )
+
+# Trip Feature (normalize trip cost and speed)
+sample_data <- sample_data %>%
+  mutate(
+    fare_per_mile = ifelse(trip_miles > 0, base_passenger_fare / trip_miles, NA),
+    speed_mph = ifelse(trip_time > 0, trip_miles / (trip_time / 3600), NA)
+  )
+
+# Handling outliers
+sample_data <- sample_data %>%
+  filter(
+    trip_miles > 0,
+    trip_time > 0,
+    base_passenger_fare > 0,
+    fare_per_mile > 0,
+    fare_per_mile < 100,
+    speed_mph > 1 & speed_mph < 80
+  )
+
+# Distance and Fare 
+sample_data <- sample_data %>%
+  mutate(
+    trip_distance = trip_miles,
+    fare_distance_interaction = fare_per_mile * trip_miles
+  )
+
+# Peak-hour indicators (help detect commute/surge patterns)
+sample_data <- sample_data %>%
+  mutate(
+    morning_peak = ifelse(hour %in% 7:9, 1, 0), # 7 AM to 9 AM
+    evening_peak = ifelse(hour %in% 17:20, 1, 0), # 5 PM to 8 PM
+    late_night = ifelse(hour %in% 0:5, 1, 0) # midnight to 5 AM
+  )
+
+# Aggregation (Hourly) - convert trip-level data into hourly-level data
+hourly_data <- sample_data %>%
+  group_by(day, hour) %>%
+  summarise(
+    ride_count = n(),
+    avg_fare = mean(base_passenger_fare),
+    avg_trip_miles = mean(trip_miles),
+    avg_trip_time = mean(trip_time),
+    avg_speed = mean(speed_mph),
+    rain_flag = first(rain_flag),
+    snow_flag = first(snow_flag),
+    is_weekend = first(is_weekend),
+    is_holiday = first(is_holiday),
+    month = first(month),
+    hour_sin = first(hour_sin),
+    hour_cos = first(hour_cos),
+    .groups = "drop"
+  ) %>%
+  arrange(day, hour)
+
+# High-demand flag
+threshold <- quantile(hourly_data$ride_count, 0.9) # Calculate the 90th percentile of hourly ride count
+
+# Flags the top 10% busiest hours that is useful for surge-like demand analysis
+hourly_data <- hourly_data %>%
+  mutate(
+    high_demand = ifelse(ride_count >= threshold, 1, 0)  
+  )
+
+# Lag and rolling feature (These are important because demand is highly time-dependent)
+hourly_data <- hourly_data %>%
+  arrange(day, hour) %>% 
+  mutate(
+    lag_1hr = lag(ride_count, 1),
+    lag_24hr = lag(ride_count, 24),
+    rolling_3hr = zoo::rollmean(ride_count, 3, fill = NA, align = "right")
+  )
+
+# Removes rows where lag/rolling values are missing
+model_data <- hourly_data %>%
+  drop_na() 
+
+# Join hourly demand back to trip-level data
+sample_data <- sample_data %>%
+  left_join(
+    hourly_data %>% select(day, hour, ride_count),
+    by = c("day", "hour")
+  )
+
+# Convert categorical variables into factors
+sample_data <- sample_data %>%
+  mutate(
+    rain_flag = as.factor(rain_flag),
+    snow_flag = as.factor(snow_flag),
+    day_of_week = as.factor(day_of_week),
+    is_weekend = as.factor(is_weekend),
+    is_holiday = as.factor(is_holiday)
+  )
+
+# Interaction features
+sample_data <- sample_data %>%
+  mutate(
+    rain_peak_interaction = as.numeric(rain_flag == "Rain") * hour,
+    weekend_peak = as.numeric(as.character(is_weekend) == "1") * hour
+  )
+
+# Check final sample data
+str(sample_data)
+
+print("Summary of sample data:")
+summary(sample_data[, c("trip_miles","trip_time","base_passenger_fare",
+                       "fare_per_mile","speed_mph","ride_count")])
+
+cat(dim(sample_data), "\n")
+cat(dim(model_data), "\n")
+``` 
+
+```{r} 
+## EDA (Feature Engineering)
+
+# Model data 
+str(model_data)
+
+summary(model_data %>% select(ride_count, avg_fare, avg_trip_miles, avg_trip_time, avg_speed))
+
+# Ride demand by hour plot
+ggplot(model_data, aes(x = hour, y = ride_count)) +
+  geom_line(color = "blue") +
+  geom_point() +
+  labs(title = "Ride Demand by Hour", x = "Hour", y = "Ride Count")
+
+# Weekend vs Weekday
+# Count total rides for weekday vs weekend
+weekly_summary <- model_data %>%
+  group_by(is_weekend) %>%
+  summarise(total_rides = sum(ride_count), .groups = "drop")
+
+ggplot(weekly_summary, aes(x = factor(is_weekend), y = total_rides, fill = factor(is_weekend))) +
+  geom_bar(stat = "identity") +
+  labs(title = "Weekend vs Weekday Ride Demand", x = "Weekend (1 = Yes)", y = "Total Rides")
+
+
+# Weather Impact
+# Rain vs No Rain
+# Compute average hourly rides by rain condition
+rain_summary <- model_data %>%
+  group_by(rain_flag) %>%
+  summarise(avg_hourly_rides = mean(ride_count),
+            avg_fare = mean(avg_fare),
+            .groups = "drop")
+
+ggplot(rain_summary, aes(x = rain_flag, y = avg_hourly_rides, fill = rain_flag)) +
+  geom_bar(stat = "identity") +
+  labs(title = "Average Hourly Rides (Rain vs No Rain)")
+
+# Snow vs No Snow
+snow_summary <- model_data %>%
+  group_by(snow_flag) %>%
+  summarise(avg_hourly_rides = mean(ride_count),
+            avg_fare = mean(avg_fare),
+            .groups = "drop")
+ggplot(snow_summary, aes(x = snow_flag, y = avg_hourly_rides, fill = snow_flag)) +
+  geom_bar(stat = "identity") +
+  labs(title = "Average Hourly Rides(Snow vs No Snow)")
+
+# Price vs hourly demand
+ggplot(model_data, aes(x = avg_fare, y = ride_count)) +
+  geom_point(alpha = 0.5, color = "red") +
+  labs(title = "Price vs Hourly Ride Demand", x = "Average Fare", y = "Ride Count")
+
+# Linear regression
+price_model <- lm(ride_count ~ avg_fare, data = model_data)
+summary(price_model)
+
+# Surge detection
+# Define Surge as ride_count > 120% of average ride_count
+model_data <- model_data %>%
+  mutate(surge_flag = ifelse(ride_count > 1.2 * mean(ride_count), "Surge", "Normal"))
+
+ggplot(model_data, aes(x = hour, y = ride_count, color = surge_flag)) +
+  geom_point() +
+  labs(title = "Hourly Surge Detection")
+
+# Feature checks
+# Fare per mile & Speed distribution
+ggplot(model_data, aes(x = avg_speed)) +
+  geom_histogram(bins = 50, fill = "lightgreen") +
+  labs(title = "Average Speed Distribution")
+
+# Correlation Matrix
+numeric_vars <- model_data %>% select(ride_count, avg_fare, avg_trip_miles, avg_trip_time, avg_speed)
+cor_matrix <- cor(numeric_vars, use = "complete.obs")
+print(cor_matrix)
+``` 
+
+
+```{r}
+# Create a separate folder for analysis results if it does not exist
+if (!dir.exists("analysis_data")) dir.create("analysis_data", recursive = TRUE)
+write_csv(model_data, "analysis_data/model_data.csv")
+```

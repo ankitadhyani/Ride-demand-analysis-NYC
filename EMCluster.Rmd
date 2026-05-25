@@ -1,0 +1,364 @@
+---
+title: "Phase 3.1: Expectation Maximization"
+author: "Group 22"
+output: html_document
+---
+
+```{r setup, message=FALSE, warning=FALSE, include=FALSE}
+packages <- c("tidyverse", "dplyr", "mclust", "ggplot2")
+
+for (p in packages) {
+  if (!require(p, character.only = TRUE)) {
+    install.packages(p)
+    library(p, character.only = TRUE)
+  }
+}
+```
+
+## 1. Research Question
+
+The proposal question is:
+
+**When do surge-like demand patterns occur?**
+
+In this section, I use Expectation-Maximization (EM) clustering to identify hidden demand patterns in the ride data. Instead of assuming that all hours follow one common demand structure, EM clustering groups observations that look similar based on ride demand, hour of day, weather, weekend status, and trip-related features.
+
+This step is useful because surge-like demand may not happen randomly. It may occur during specific demand regimes, such as evening peak periods or high-activity daytime periods. The purpose of this file is to create those demand-regime clusters and then save the cluster labels for later regression analysis.
+
+The cluster labels are later used to check whether the relationship between price and demand changes across demand groups.
+
+## 2. Load Data
+
+Here I load the model data created from the earlier feature engineering step.
+
+This dataset already contains the variables needed for EM clustering and demand modeling, including ride count, fare, trip distance, trip time, speed, weather indicators, and weekend indicator. Each observation represents an hourly aggregated demand record, so the clustering is identifying patterns across hourly demand conditions.
+
+```{r}
+model_data <- read.csv("analysis_data/model_data.csv")
+```
+
+## 3. PCA Before EM Clustering
+
+I use Principal Component Analysis (PCA) for the trip-related variables: average fare, average trip miles, average trip time, and average speed.
+
+The reason for using PCA is that these trip variables are related to each other. For example, longer trips may also have longer trip times and different speeds. If all of these correlated variables are directly used in clustering, they can repeat similar information. PCA summarizes the shared variation into fewer components.
+
+Here, I keep the first two principal components, PC1 and PC2. These two PCA scores are then used in EM clustering along with ride count, hour, rain flag, snow flag, and weekend flag.
+
+```{r}
+pca_data <- model_data %>%
+  select(avg_fare, avg_trip_miles, avg_trip_time, avg_speed)
+
+pca_model <- prcomp(pca_data, scale. = TRUE)
+pca_model
+pca_scores <- as.data.frame(pca_model$x[, 1:2])
+colnames(pca_scores) <- c("PC1", "PC2")
+```
+
+### Interpretation
+
+PCA is not the final model here. It is a preprocessing step used to create compact trip-pattern variables before clustering. By keeping PC1 and PC2, the EM model can still use the main information from fare, distance, time, and speed, but in a simpler form.
+
+This helps make the cluster formation more stable and easier to interpret because the EM model is not overloaded with several highly related trip variables.
+
+## 4. Prepare EM Data
+
+Now I prepare the dataset that will be used for EM clustering.
+
+I keep the important variables:
+
+- ride_count
+- hour
+- rain_flag
+- snow_flag
+- is_weekend
+- PC1
+- PC2
+
+The weather and weekend variables are converted into numeric format because EM clustering needs numeric input. I also keep `row_id` temporarily so that the cluster labels can be joined back to the original dataset after the EM model is fitted.
+
+```{r}
+em_data <- model_data %>%
+  mutate(row_id = row_number()) %>%
+  select(
+    row_id,
+    ride_count,
+    hour,
+    rain_flag,
+    snow_flag,
+    is_weekend
+  ) %>%
+  bind_cols(pca_scores) %>%
+  mutate(
+    rain_flag = ifelse(rain_flag == "Rain", 1, 0),
+    snow_flag = ifelse(snow_flag == "Snow", 1, 0),
+    is_weekend = as.numeric(as.character(is_weekend))
+  ) %>%
+  na.omit()
+
+em_features <- em_data %>%
+  select(-row_id)
+```
+
+### Interpretation
+
+The EM clustering input combines demand, time, weather, weekend behavior, and trip-pattern information. This means the clusters are not based only on ride count. They are based on the overall hourly condition of the system.
+
+This is important for the research question because surge-like periods are likely connected to both time of day and demand conditions, not just one variable alone.
+
+## 5. Scaling the EM Features
+
+Before fitting EM, I scale the features.
+
+This is important because the variables are measured on different scales. For example, `ride_count` is much larger than binary variables such as `rain_flag` or `snow_flag`. Without scaling, ride count could dominate the clustering result only because it has a larger numeric range.
+
+Scaling gives each variable a fair chance to contribute to the cluster formation.
+
+```{r}
+feature_var <- sapply(em_features, var, na.rm = TRUE)
+
+em_features <- em_features[, !is.na(feature_var) & feature_var > 0, drop = FALSE]
+
+em_scaled <- scale(em_features)
+em_scaled <- unname(as.matrix(em_scaled))
+```
+
+### Interpretation
+
+The zero-variance check removes variables that do not vary in the clustering data. This avoids technical issues during model fitting. After scaling, the EM model is fitted on standardized features, so the final clusters reflect patterns across all selected variables rather than being driven by the largest-scale variable.
+
+## 6. Fit EM Clustering Model
+
+Here I fit the EM clustering model using `Mclust`.
+
+I allow the model to test 2 to 4 clusters. The model selects the best structure using BIC (Bayesian Information Criterion). In this output, the selected model is a VEV Gaussian mixture model with 4 components.
+
+```{r}
+set.seed(123)
+
+em_model <- Mclust(em_scaled, G = 2:4)
+em_model
+
+summary(em_model)
+```
+
+### Output Interpretation
+
+The EM model selected **4 clusters** using the VEV covariance structure. The output shows:
+
+- log-likelihood = **-2798.711**
+- n = **713** observations
+- df = **125**
+- BIC = **-6418.608**
+- ICL = **-6425.619**
+
+The clustering table shows the number of observations in each cluster:
+
+- Cluster 1: **116** observations
+- Cluster 2: **173** observations
+- Cluster 3: **114** observations
+- Cluster 4: **310** observations
+
+This means the model found four different demand regimes in the hourly ride data. Cluster 4 is the largest group, while Clusters 1 and 3 are smaller, more specific regimes. The important point is that the EM model did not force all observations into one common pattern; it separated the data into distinct demand groups.
+
+## 7. Add Cluster Labels Back to the Original Data
+
+After fitting the EM model, I add the cluster labels back to the original dataset.
+
+This creates a new dataset called `model_data_em`. This file will be used later in regression to check whether cluster membership explains demand and whether price sensitivity changes across demand regimes.
+
+```{r}
+model_data_em <- model_data %>%
+  mutate(row_id = row_number()) %>%
+  inner_join(
+    em_data %>%
+      select(row_id) %>%
+      mutate(cluster = as.factor(em_model$classification)),
+    by = "row_id"
+  ) %>%
+  select(-row_id)
+
+table(model_data_em$cluster)
+```
+
+### Interpretation
+
+The cluster counts after joining are the same as the EM output: 116, 173, 114, and 310 observations. This confirms that the cluster labels were successfully attached back to the original hourly dataset.
+
+Now each hourly observation has an assigned EM cluster, so the dataset is ready for both visual interpretation and later regression modeling.
+
+## 8. Cluster Summary
+
+This table helps me understand what each cluster represents.
+
+I summarize average demand, average hour, average fare, trip miles, trip time, speed, rain percentage, snow percentage, weekend percentage, and number of observations.
+
+```{r}
+cluster_summary <- model_data_em %>%
+  group_by(cluster) %>%
+  summarise(
+    avg_demand = mean(ride_count, na.rm = TRUE),
+    avg_hour = mean(hour, na.rm = TRUE),
+    avg_fare = mean(avg_fare, na.rm = TRUE),
+    avg_trip_miles = mean(avg_trip_miles, na.rm = TRUE),
+    avg_trip_time = mean(avg_trip_time, na.rm = TRUE),
+    avg_speed = mean(avg_speed, na.rm = TRUE),
+    rain_pct = mean(rain_flag == "Rain", na.rm = TRUE),
+    snow_pct = mean(snow_flag == "Snow", na.rm = TRUE),
+    weekend_pct = mean(as.numeric(as.character(is_weekend)), na.rm = TRUE),
+    n = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(avg_demand))
+
+cluster_summary
+view(cluster_summary)
+```
+
+### Output Interpretation
+
+The cluster summary is arranged from highest average demand to lowest average demand.
+
+- **Cluster 3** has the highest average demand, about **1,809 rides per hour**, with an average hour around **20.1**, which is around 8 PM. This looks like an evening peak demand regime.
+- **Cluster 2** has the second-highest average demand, about **1,622 rides per hour**, with an average hour around **11.7**, which is late morning to midday. This looks like a daytime high-demand regime.
+- **Cluster 4** has medium average demand, about **1,369 rides per hour**, with an average hour around **11.5**. This cluster is larger and more mixed, so it may represent broader normal-to-medium demand conditions.
+- **Cluster 1** has the lowest average demand, about **552 rides per hour**, with an average hour around **3.11**, which is early morning. This looks like an off-peak or low-demand regime.
+
+The summary supports the idea that EM clustering is separating the data into meaningful demand regimes. The clusters are not just arbitrary labels; they correspond to different average demand levels and different times of day.
+
+## 9. Cluster Interpretation
+
+From the EM result, the model selected **4 clusters**.
+
+Based on the cluster summary:
+
+- **Cluster 3** represents the strongest demand regime. It has the highest average ride count and is centered around evening hours.
+- **Cluster 2** also represents high demand, but it is more connected to daytime or midday demand.
+- **Cluster 4** represents a broader mixed-demand group. It has a large number of observations and medium average demand.
+- **Cluster 1** represents the lowest-demand group and is mostly associated with early morning/off-peak hours.
+
+This shows that ride demand is not uniform across the dataset. EM clustering is separating the data into hidden demand regimes that match real-world patterns such as off-peak, daytime demand, mixed demand, and evening peak demand.
+
+## 10. EM Cluster Plot
+
+This plot shows how ride count changes by hour for each cluster.
+
+If the colors separate clearly, it means the clusters are capturing different demand patterns across the day.
+
+```{r}
+ggplot(model_data_em, aes(x = hour, y = ride_count, color = cluster)) +
+  geom_point(alpha = 0.6) +
+  labs(
+    title = "EM Clustering of Ride Demand Patterns",
+    x = "Hour of Day",
+    y = "Ride Count",
+    color = "Cluster"
+  ) +
+  theme_minimal()
+```
+
+### Plot Interpretation
+
+The scatter plot shows that the clusters are not randomly mixed across hour and ride count.
+
+Cluster 1 appears mainly in the low-demand early morning region. Cluster 2 appears more around the daytime high-demand range. Cluster 3 appears in the evening high-demand range, especially around the higher ride-count area. Cluster 4 is more spread out and captures a wider mixed-demand pattern.
+
+This visual supports the EM result because the clusters separate different hourly demand conditions instead of forming one blended group.
+
+## 11. Average Demand by Hour Across Clusters
+
+This plot shows the average ride demand by hour for each cluster.
+
+It is useful because it shows whether each cluster follows a different hourly demand pattern.
+
+```{r}
+ggplot(model_data_em, aes(x = hour, y = ride_count, color = cluster)) +
+  stat_summary(fun = mean, geom = "line", linewidth = 1.2) +
+  labs(
+    title = "Average Demand by Hour Across Clusters",
+    x = "Hour of Day",
+    y = "Average Ride Count",
+    color = "Cluster"
+  ) +
+  theme_minimal()
+```
+
+### Plot Interpretation
+
+The line plot shows that the clusters follow different time-of-day demand patterns.
+
+Cluster 1 stays low and is concentrated in the early morning hours. Cluster 2 shows high daytime demand, including a strong rise around the morning-to-midday period. Cluster 3 is concentrated around evening hours with high average ride counts. Cluster 4 shows a wider pattern and reaches high demand during later hours as well.
+
+This supports the conclusion that surge-like demand is related to the underlying demand regime and time of day. The pattern is not random; demand changes by hour, and the EM clusters capture those changes.
+
+## 12. Demand Distribution by Cluster
+
+This boxplot compares the ride count distribution for each cluster.
+
+It helps show which clusters have higher or lower demand and whether there is wide variation inside each cluster.
+
+```{r}
+ggplot(model_data_em, 
+       aes(x = factor(cluster, levels = c(3,2,4,1)), 
+           y = ride_count, 
+           fill = factor(cluster))) +
+  geom_boxplot(alpha = 0.7) +
+  scale_x_discrete(labels = c(
+    "3" = "Evening Peak",
+    "2" = "Midday",
+    "4" = "Mixed",
+    "1" = "Off-Peak"
+  )) +
+  labs(
+    title = "Demand Separation Across Clusters",
+    x = "Cluster",
+    y = "Ride Count"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+### Plot Interpretation
+
+The boxplot clearly shows demand separation across clusters.
+
+Cluster 3 has the highest demand distribution, with a high median ride count. Cluster 2 also has a high median demand level, but it is lower than Cluster 3. Cluster 4 has a wider spread, showing that it contains more mixed demand conditions. Cluster 1 has the lowest distribution, confirming that it represents off-peak demand.
+
+This plot is important because it validates the cluster summary visually. The EM model is not only creating labels mathematically; the clusters also show visible differences in ride-count distribution.
+
+## 13. Why This Step Is Important
+
+This EM clustering step is important because it creates an additional demand-regime variable.
+
+Instead of only using the base regression model, I can include `cluster` in the regression model. This helps to check:
+
+- whether cluster has an effect on demand
+- whether the price effect changes across demand clusters
+- whether the cluster interaction model improves the regression result
+
+The main value of this step is interpretation. EM clustering gives a data-driven way to describe the different demand environments in the ride-sharing data. These demand environments can then be used to explain why the same price level may not have the same relationship with demand during off-peak, midday, mixed, and evening peak periods.
+
+## 14. Final Interpretation
+
+The EM clustering result shows that the ride demand data contains different hidden demand patterns.
+
+The model selected **4 clusters** from **713 hourly observations**. These clusters represent different demand regimes:
+
+- **Cluster 3:** evening peak/highest-demand regime
+- **Cluster 2:** daytime high-demand regime
+- **Cluster 4:** mixed medium-demand regime
+- **Cluster 1:** off-peak/lowest-demand regime
+
+The output shows that Cluster 3 has the highest average demand, about **1,809 rides per hour**, while Cluster 1 has the lowest average demand, about **552 rides per hour**. This is a large difference, so the clusters are meaningful for understanding when high-demand and surge-like patterns occur.
+
+Overall, surge-like demand does not appear to be random. It is connected to the underlying demand regime, especially time-of-day patterns. Using these clusters in the later regression step will help test whether price sensitivity changes across demand regimes.
+
+## 15. Save EM Cluster Data
+
+Finally, I save the dataset with cluster labels.
+
+This file will be used in the regression file for base model, cluster model, and interaction cluster model comparison.
+
+```{r}
+write_csv(model_data_em, "analysis_data/model_data_em.csv")
+```

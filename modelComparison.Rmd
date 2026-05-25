@@ -1,0 +1,289 @@
+---
+title: "Phase 3.3: Model Comparison"
+author: "Group 22"
+output: html_document
+---
+
+```{r setup, message=FALSE, warning=FALSE, include=FALSE}
+library(dplyr)
+library(ggplot2)
+library(broom)
+library(knitr)
+```
+
+## 1. Purpose of This File
+
+This file compares three regression models to evaluate whether the EM cluster information improves the demand model.
+
+The goal is not only to improve prediction accuracy, but also to understand how demand behavior changes across different demand regimes identified by EM clustering.
+
+The three models compared are:
+
+Base regression model Regression model with EM cluster Regression model with average fare and EM cluster interaction
+
+The purpose of this comparison is to:
+
+check whether the EM clusters help explain variation in ride demand examine whether demand differs across clusters analyze whether the relationship between fare and demand changes across different demand regimes
+
+This helps determine whether price sensitivity is constant or varies depending on the underlying demand conditions (such as normal vs surge-like periods).
+
+## 2. Load EM Cluster Data
+
+Here I load the dataset created from the EM clustering step.
+
+This dataset contains the original modeling variables along with the `cluster` label assigned by the EM model. These cluster labels allow me to test whether the hidden demand groups found by EM improve the regression results.
+
+```{r}
+model_data_em <- read.csv("analysis_data/model_data_em.csv")
+```
+
+## 3. Fix Data Types
+
+Before fitting the regression models, I convert categorical variables into factor format.
+
+This is needed because rain, snow, weekend, and cluster are categories. Treating them as factors allows the regression model to estimate separate effects for each category instead of treating them as continuous numeric values.
+
+```{r}
+model_data_em <- model_data_em %>%
+  mutate(
+    rain_flag = as.factor(rain_flag),
+    snow_flag = as.factor(snow_flag),
+    is_weekend = as.factor(is_weekend),
+    cluster = as.factor(cluster)
+  )
+
+str(model_data_em)
+table(model_data_em$cluster)
+```
+
+The output shows that the dataset has 713 observations and 20 variables. The cluster frequency table shows that the EM model assigned observations into four clusters: Cluster 1 has 116 observations, Cluster 2 has 173, Cluster 3 has 114, and Cluster 4 has 310. This confirms that the cluster variable was added successfully and is ready for regression comparison.
+
+## 4. Base Regression Model
+
+The base model predicts ride demand using average fare, trip-related variables, weather indicators, weekend indicator, and time-of-day variables.
+
+This model does not include the EM cluster variable. I use it as the reference model so that I can compare whether adding clusters improves the explanation of ride demand.
+
+```{r}
+base_model <- lm(
+  ride_count ~ avg_fare +
+    avg_trip_miles + avg_trip_time +
+    rain_flag + snow_flag +
+    is_weekend +
+    hour_sin + hour_cos,
+  data = model_data_em
+)
+
+summary(base_model)
+```
+
+### Base Model Explanation and Interpretation
+
+The base model is statistically significant overall, with an F-statistic p-value less than 2.2e-16. The adjusted R-squared is 0.6496, meaning this model explains about 65% of the variation in hourly ride demand.
+
+The `avg_fare` coefficient is -88.6201 with a very small p-value. This means that, after adjusting for trip features, weather, weekend, and time of day, higher average fare is associated with lower ride demand in the base model.
+
+The trip variables are also significant. `avg_trip_miles` has a negative coefficient, while `avg_trip_time` has a positive coefficient. Snow is significant and negative, meaning snow conditions are associated with lower demand after controlling for the other variables. Weekend is significant and positive, indicating that weekend hours are associated with higher ride demand in this dataset.
+
+The base model gives a useful starting point, but it does not account for the different demand regimes identified by EM clustering.
+
+## 5. Cluster Regression Model
+
+The cluster model adds the EM cluster variable to the base regression model.
+
+This checks whether the demand groups created by EM clustering explain additional variation in ride demand beyond fare, trip variables, weather, weekend, and time of day.
+
+```{r}
+cluster_model <- lm(
+  ride_count ~ avg_fare +
+    avg_trip_miles + avg_trip_time +
+    rain_flag + snow_flag +
+    is_weekend +
+    hour_sin + hour_cos +
+    cluster,
+  data = model_data_em
+)
+
+summary(cluster_model)
+```
+
+### Cluster Model Explanation and Interpretation
+
+After adding cluster to the model, the adjusted R-squared increases from 0.6496 to 0.7144. This means the model explains more variation in ride demand after including the EM demand groups.
+
+The cluster coefficients show how each cluster differs from the reference cluster, Cluster 1, after controlling for the other variables. Cluster 2 has a positive and significant coefficient of 170.5099. Cluster 3 has a much larger positive and significant coefficient of 657.5328. Cluster 4 has a positive coefficient of 127.4934, but it is not statistically significant at the 0.05 level.
+
+This output shows that EM clusters are not just arbitrary labels. At least some clusters represent meaningfully different demand levels even after adjusting for fare, trip characteristics, weather, weekend, and time patterns.
+
+## 6. Interaction Regression Model
+
+The interaction model checks whether the effect of fare changes across clusters.
+
+Here I include `avg_fare * cluster`.
+
+This means the model includes:
+
+-   the direct effect of average fare
+-   the direct effect of cluster
+-   the interaction between average fare and cluster
+
+```{r}
+interaction_model <- lm(
+  ride_count ~ avg_fare * cluster +
+    avg_trip_miles + avg_trip_time +
+    rain_flag + snow_flag +
+    is_weekend +
+    hour_sin + hour_cos,
+  data = model_data_em
+)
+
+summary(interaction_model)
+```
+
+### Interaction Model Explanation and Interpretation
+
+The interaction model has the highest adjusted R-squared among the three models, 0.7297. This means it explains more variation in ride demand than both the base model and the cluster-only model.
+
+In this model, the main `avg_fare` coefficient represents the fare effect for the reference cluster, Cluster 1. This coefficient is -5.3980 and is not statistically significant. The interaction terms show whether the fare effect is different in the other clusters compared with Cluster 1.
+
+The interaction for Cluster 2 is -99.7209 with a p-value of 0.000450, so the fare-demand relationship is significantly more negative in Cluster 2 compared with Cluster 1. The interaction for Cluster 4 is -141.5014 with a very small p-value, so Cluster 4 also has a significantly stronger negative fare-demand relationship. The interaction for Cluster 3 is -27.6922 with a p-value of 0.484491, so the fare effect in Cluster 3 is not significantly different from Cluster 1.
+
+This result is important because it shows that price sensitivity is not the same across all demand regimes. Some clusters respond more strongly to fare changes, while Cluster 3 does not show a statistically significant additional fare effect.
+
+## 7. Model Comparison Table
+
+Here I compare the three models using AIC, BIC, adjusted R-squared, and RMSE.
+
+The idea is:
+
+-   Lower AIC is better
+-   Lower BIC is better
+-   Higher adjusted R-squared is better
+-   Lower RMSE is better
+
+```{r}
+model_compare <- data.frame(
+  Model = c("Base Model", "Cluster Model", "Interaction Model"),
+  AIC = c(AIC(base_model), AIC(cluster_model), AIC(interaction_model)),
+  BIC = c(BIC(base_model), BIC(cluster_model), BIC(interaction_model)),
+  Adjusted_R2 = c(
+    summary(base_model)$adj.r.squared,
+    summary(cluster_model)$adj.r.squared,
+    summary(interaction_model)$adj.r.squared
+  ),
+  RMSE = c(
+    sqrt(mean(residuals(base_model)^2)),
+    sqrt(mean(residuals(cluster_model)^2)),
+    sqrt(mean(residuals(interaction_model)^2))
+  )
+)
+
+kable(model_compare, digits = 4)
+```
+
+### Model Comparison Interpretation
+
+The model comparison table shows a clear improvement after adding EM cluster information.
+
+The base model has an adjusted R-squared of 0.6496 and RMSE of 373.1756. After adding cluster, the adjusted R-squared increases to 0.7144 and RMSE decreases to 336.2115. This means the cluster model explains more variation and has lower prediction error than the base model.
+
+The interaction model performs best overall. It has the lowest AIC, 10309.24, the lowest BIC, 10382.35, the highest adjusted R-squared, 0.7297, and the lowest RMSE, 326.3932. This means the best-fitting model is the one that allows the fare effect to vary by cluster.
+
+## 8. ANOVA Model Comparison
+
+ANOVA is used here to compare the nested regression models.
+
+This checks whether adding cluster terms and interaction terms gives a meaningful improvement over the simpler model.
+
+```{r}
+anova(base_model, cluster_model, interaction_model)
+```
+
+### ANOVA Interpretation
+
+The ANOVA output shows that adding cluster to the base model significantly improves model fit. The comparison from the base model to the cluster model has an F-statistic of 57.268 and a p-value less than 2.2e-16.
+
+The comparison from the cluster model to the interaction model is also significant, with an F-statistic of 14.208 and a p-value of 5.369e-09.
+
+This means both improvements are unlikely to be due to random chance. First, adding EM clusters improves the model. Second, allowing the fare effect to vary by cluster improves the model further.
+
+## 9. Cluster Terms
+
+This table shows only the cluster-related coefficients from the cluster model.
+
+```{r}
+tidy(cluster_model) %>%
+  filter(grepl("cluster", term)) %>%
+  kable(digits = 4)
+```
+
+### Cluster Terms Interpretation
+
+The cluster coefficient table shows that Cluster 2 and Cluster 3 differ significantly from the reference cluster, Cluster 1.
+
+Cluster 2 has an estimated coefficient of 170.5099 with a p-value of 0.0044. This means Cluster 2 has higher expected demand than Cluster 1 after controlling for the other variables.
+
+Cluster 3 has an estimated coefficient of 657.5328 with a p-value close to 0. This is the strongest cluster effect in this model, showing that Cluster 3 has much higher expected demand than Cluster 1 after adjustment.
+
+Cluster 4 has an estimated coefficient of 127.4934, but its p-value is 0.1096, so it is not statistically significant at the 0.05 level. This means Cluster 4 does not show a clear adjusted difference from Cluster 1 in this model.
+
+## 10. Interaction Terms
+
+This table shows only the interaction terms between average fare and cluster.
+
+```{r}
+tidy(interaction_model) %>%
+  filter(grepl("avg_fare:cluster", term)) %>%
+  kable(digits = 4)
+```
+
+### Interaction Terms Interpretation
+
+The interaction terms show whether the fare-demand relationship changes across clusters compared with the reference cluster.
+
+The interaction for Cluster 2 is -99.7209 and statistically significant. This means fare has a stronger negative association with demand in Cluster 2 compared with Cluster 1.
+
+The interaction for Cluster 3 is -27.6922, but it is not statistically significant because the p-value is 0.4845. This means there is not enough evidence that the fare effect in Cluster 3 differs from the reference cluster.
+
+The interaction for Cluster 4 is -141.5014 and statistically significant. This means Cluster 4 has the strongest negative fare interaction among the clusters.
+
+Overall, the interaction results support the conclusion that price sensitivity is different across demand regimes, especially for Clusters 2 and 4.
+
+## 11. Best Model by AIC
+
+Here I sort the models by AIC.
+
+The model with the lowest AIC is considered the best by this criterion.
+
+```{r}
+model_compare %>% arrange(AIC)
+```
+
+### Best Model Interpretation
+
+The AIC ranking shows that the interaction model is the best model by AIC, followed by the cluster model and then the base model.
+
+The interaction model has the lowest AIC of 10309.24. This confirms that the model with `avg_fare * cluster` gives the best balance between model fit and model complexity among the three models compared here.
+
+## 12. Final Interpretation
+
+This file is a model comparison step used to check whether EM clusters improve the regression model.
+
+The base model gives the main relationship between fare, trip variables, weather, weekend, time of day, and ride demand. It explains about 65% of the variation in demand.
+
+The cluster model improves the result by adding EM demand groups. Its adjusted R-squared increases to 0.7144 and RMSE decreases to 336.2115, showing that cluster information adds useful explanatory power.
+
+The interaction model performs the best. It has the lowest AIC and BIC, the highest adjusted R-squared of 0.7297, and the lowest RMSE of 326.3932. The ANOVA result also confirms that the improvement from the cluster model to the interaction model is statistically significant.
+
+The interaction terms show that fare sensitivity is not the same across clusters. Clusters 2 and 4 show significant negative fare interactions, while Cluster 3 does not show a significant additional fare effect. This supports the idea that the price-demand relationship changes across different demand regimes.
+
+Overall, the EM cluster variable is useful because it improves model fit and helps explain how price sensitivity differs across normal and surge-like demand patterns.
+
+## 13. Save Models
+
+Finally, I save the base model and cluster model so they can be reused in the next files.
+
+```{r}
+saveRDS(base_model, "analysis_data/base_model.rds")
+saveRDS(cluster_model, "analysis_data/cluster_model.rds")
+```

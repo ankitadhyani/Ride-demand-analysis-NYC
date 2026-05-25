@@ -1,0 +1,405 @@
+---
+title: "Phase 1.1: Cleaning Data"
+author: "Group 22"
+output: html_document
+---
+
+```{r setup, message=FALSE, warning=FALSE, include=FALSE}
+# Required Libraries
+packages <- c("tidyverse",  # includes (dplyr,ggplot2,readr,tidyr)
+              "lubridate",  # for date-time handling
+              "zoo",        # for rolling functions
+              "geosphere")  # for geographic calculations
+
+for (p in packages) {
+  if (!require(p, character.only = TRUE)) {
+    install.packages(p)
+    library(p, character.only = TRUE)
+  }
+}
+
+```
+
+```{r}
+set.seed(123)
+
+# Load datasets
+weather <- read_csv("data/4254465.csv") # NOAA weather data
+rides <- read_csv("data/fhvhv_tripdata_2026-01.csv") # NYC ride trip data
+# Head of rides and Weather data
+head(rides)
+head(weather)
+# Columns of ride and weather data
+colnames(rides)
+str(rides)
+colnames(weather)
+str(weather)
+```
+
+```{r}
+# creating Sample data
+rides_sample <- rides %>% sample_n(100000)
+```
+
+```{r}
+#Diagnosing Missing value of ride data
+missing_values <- colSums(is.na(rides))
+missing_values
+```
+
+```{r}
+# Diagnosing duplicate rows of ride data
+sum(duplicated(rides_sample))
+```
+
+```{r}
+# outliers of ride data basic check
+summary(rides_sample$trip_miles)
+summary(rides_sample$base_passenger_fare)
+summary(rides_sample$trip_time)
+```
+
+```{r}
+## outliers(boxplots)
+# Trip Distance
+ggplot(rides_sample, aes(y = trip_miles)) +
+  geom_boxplot() +
+  labs(title = "Outliers in Trip Distance")
+# Fare
+ggplot(rides_sample, aes(y = base_passenger_fare)) +
+  geom_boxplot() +
+  labs(title = "Outliers in Fare")
+#Trip Time
+ggplot(rides_sample, aes(y = trip_time)) +
+  geom_boxplot() +
+  labs(title = "Outliers in Trip Time")
+```
+
+```{r}
+## IQR method
+# Trip distance 
+Q1_dist <- quantile(rides_sample$trip_miles, 0.25, na.rm = TRUE)
+Q3_dist <- quantile(rides_sample$trip_miles, 0.75, na.rm = TRUE)
+IQR_dist <- Q3_dist - Q1_dist
+lower_dist <- Q1_dist - 1.5 * IQR_dist
+upper_dist <- Q3_dist + 1.5 * IQR_dist
+lower_dist
+upper_dist
+sum(rides_sample$trip_miles < lower_dist | rides_sample$trip_miles > upper_dist, na.rm = TRUE)
+
+# Fare
+Q1_fare <- quantile(rides_sample$base_passenger_fare, 0.25, na.rm = TRUE)
+Q3_fare <- quantile(rides_sample$base_passenger_fare, 0.75, na.rm = TRUE)
+IQR_fare <- Q3_fare - Q1_fare
+lower_fare <- Q1_fare - 1.5 * IQR_fare
+upper_fare <- Q3_fare + 1.5 * IQR_fare
+lower_fare
+upper_fare
+sum(rides_sample$base_passenger_fare < lower_fare | rides_sample$base_passenger_fare > upper_fare, na.rm = TRUE)
+
+# Trip Time
+Q1_time <- quantile(rides_sample$trip_time, 0.25, na.rm = TRUE)
+Q3_time <- quantile(rides_sample$trip_time, 0.75, na.rm = TRUE)
+IQR_time <- Q3_time - Q1_time
+lower_time <- Q1_time - 1.5 * IQR_time
+upper_time <- Q3_time + 1.5 * IQR_time
+lower_time
+upper_time
+sum(rides_sample$trip_time < lower_time | rides_sample$trip_time > upper_time, na.rm = TRUE)
+```
+
+```{r}
+# Data Validation(impossible values check)
+rides_sample %>%
+  filter(
+    trip_miles <= 0 |
+    base_passenger_fare <= 0 |
+    trip_time <= 0
+  ) %>%
+  nrow()
+```
+
+```{r}
+## checking extreme unrealistic values
+rides_sample %>%
+  filter(
+    trip_miles > 100 |
+    base_passenger_fare > 500
+  ) %>%
+  nrow()
+```
+
+```{r}
+# Checking time consistency (pickup time > dropoff time)
+rides_sample %>%
+  filter(pickup_datetime > dropoff_datetime)
+```
+
+```{r}
+# Distance vs Fare
+ggplot(rides_sample, aes(x = trip_miles, y = base_passenger_fare)) +
+  geom_point(alpha = 0.3, color = "blue") +
+  xlim(0, 200) + 
+  ylim(0, 400) +
+  labs(
+    title = "Fare vs Distance",
+    x = "Trip Distance (miles)",
+    y = "Base Passenger Fare"
+  )
+```
+
+```{r}
+# Distance vs Time
+ggplot(rides_sample, aes(x = trip_miles, y = trip_time)) +
+  geom_point(alpha = 0.3, color = "green") +
+  labs(
+    title = "Distance vs Trip Time",
+    x = "Trip Distance (miles)",
+    y = "Trip Time (seconds)"
+  )
+```
+
+```{r}
+# Time vs Fare
+ggplot(rides_sample, aes(x = trip_time, y = base_passenger_fare)) +
+  geom_point(alpha = 0.3, color = "red") +
+  labs(
+    title = "Fare vs Trip Time",
+    x = "Trip Time (seconds)",
+    y = "Base Passenger Fare"
+  )
+```
+
+```{r}
+# Distance vs Time vs Fare
+rides_sample %>%
+  select(trip_miles, trip_time, base_passenger_fare) %>%
+  pairs()
+```
+
+```{r}
+# Trips with zero distance or time
+rides_sample %>%
+  filter(trip_miles <= 0 | trip_time <= 0 | base_passenger_fare <= 0)
+
+# unrealistic speed of trip
+rides_sample %>%
+  mutate(speed_mph = trip_miles / (trip_time/3600)) %>%
+  filter(speed_mph > 100)  
+```
+
+```{r}
+## datatime anamolies
+rides_sample %>%
+  filter(
+    pickup_datetime > Sys.time() | ## future pickups
+    pickup_datetime < as.POSIXct("2025-12-31")| # before dataset start
+    trip_time > 24*3600 # trips longer than 24 hours
+  )
+```
+
+```{r}
+# Data cleaning
+rides_clean <- rides
+
+# Removing trips with zero or negative distance, time, or fare
+rides_clean <- rides_clean %>%
+  filter(trip_miles > 0,
+         trip_time > 0,
+         base_passenger_fare > 0)
+
+#Handling missing values
+# Remove rows where originating_base_num is missing
+rides_clean <- rides_clean %>%
+  filter(!is.na(originating_base_num)) 
+
+#Removing unrealistic speeds (over 100 mph)
+rides_clean <- rides_clean %>%
+  mutate(speed_mph = trip_miles / (trip_time / 3600)) %>%
+  filter(speed_mph <= 100) %>%
+  select(-speed_mph)  # remove helper column
+
+# outliers(IQR method)
+# Trip distance (removes extreme trip distances)
+Q1_dist <- quantile(rides_clean$trip_miles, 0.25, na.rm = TRUE)
+Q3_dist <- quantile(rides_clean$trip_miles, 0.75, na.rm = TRUE)
+IQR_dist <- Q3_dist - Q1_dist
+rides_clean <- rides_clean %>%
+  filter(trip_miles >= (Q1_dist - 1.5*IQR_dist),
+         trip_miles <= (Q3_dist + 1.5*IQR_dist))
+# Trip Time (removes extreme trip durations)
+Q1_time <- quantile(rides_clean$trip_time, 0.25, na.rm = TRUE)
+Q3_time <- quantile(rides_clean$trip_time, 0.75, na.rm = TRUE)
+IQR_time <- Q3_time - Q1_time
+rides_clean <- rides_clean %>%
+  filter(trip_time >= (Q1_time - 1.5*IQR_time),
+         trip_time <= (Q3_time + 1.5*IQR_time))
+
+# Fare (removes extreme fares)
+Q1_fare <- quantile(rides_clean$base_passenger_fare, 0.25, na.rm = TRUE)
+Q3_fare <- quantile(rides_clean$base_passenger_fare, 0.75, na.rm = TRUE)
+IQR_fare <- Q3_fare - Q1_fare
+rides_clean <- rides_clean %>%
+  filter(base_passenger_fare >= (Q1_fare - 1.5*IQR_fare),
+         base_passenger_fare <= (Q3_fare + 1.5*IQR_fare))
+
+# Removes datetime anomalies
+rides_clean <- rides_clean %>%
+  filter(pickup_datetime >= as.POSIXct("2026-01-01"),
+         pickup_datetime <= Sys.time(),
+         trip_time <= 24*3600)
+```
+
+```{r}
+# save the ride cleaned data
+write_csv(rides_clean, "data/rides_clean.csv")
+```
+
+```{r}
+# check for cleaned ride data
+# row count comparsion
+cat("original dataset: ", nrow(rides), "\n")
+cat("cleaned dataset : ", nrow(rides_clean), "\n\n")
+
+# zero/negative values
+zero_negative_check <- rides_clean %>%
+  filter(trip_miles <= 0 | trip_time <= 0 | base_passenger_fare <= 0)
+cat("Trips with zero or negative values are ", nrow(zero_negative_check), "\n\n")
+
+# missing values
+missing_originating <- sum(is.na(rides_clean$originating_base_num))
+cat("missing values are ", missing_originating, "\n\n")
+
+# Unrealistic speed
+unrealistic_speeds <- rides_clean %>%
+  mutate(speed_mph = trip_miles / (trip_time / 3600)) %>%
+  filter(speed_mph > 100)
+cat("Trips with unrealistic speed are ", nrow(unrealistic_speeds), "\n\n")
+
+# datetime anomalies
+datetime_anomalies <- rides_clean %>%
+  filter(pickup_datetime < as.POSIXct("2026-01-01") |
+         pickup_datetime > Sys.time() |
+         trip_time > 24*3600)
+cat("Trips with datetime anomalies are", nrow(datetime_anomalies), "\n\n")
+
+
+# Summary statistics comparison of cleaned and original data
+cat("Summary of Trip distance\n")
+print(summary(rides$trip_miles))
+cat("\n")
+print(summary(rides_clean$trip_miles))
+cat("\n\n")
+cat("Summary of Trip Time\n")
+print(summary(rides$trip_time))
+cat("\n")
+print(summary(rides_clean$trip_time))
+cat("\n\n")
+cat("Summary of base Fare\n")
+print(summary(rides$base_passenger_fare))
+cat("\n")
+print(summary(rides_clean$base_passenger_fare))
+cat("\n\n")
+
+#Plots 
+# Trip Distance 
+ggplot(rides_clean, aes(y = trip_miles)) +
+  geom_boxplot(fill = "skyblue") +
+  labs(title = "Trip Miles(Cleaned)")
+# Trip Time 
+ggplot(rides_clean, aes(y = trip_time)) +
+  geom_boxplot(fill = "lightgreen") +
+  labs(title = "Trip Time(Cleaned)")
+# Fare
+ggplot(rides_clean, aes(y = base_passenger_fare)) +
+  geom_boxplot(fill = "salmon") +
+  labs(title = "Base Fare(Cleaned)")
+```
+
+```{r}
+## Weather Data:
+# Missing values
+missing_weather <- colSums(is.na(weather))
+missing_weather
+
+# Duplicate rows
+sum(duplicated(weather))
+
+## Data validation
+# Temperature
+weather %>%
+  filter(TMIN < -30 | TMAX > 110 | TAVG < -30 | TAVG > 110)
+# preciption/snow
+weather %>%
+  filter(PRCP < 0 | SNOW < 0 | SNWD < 0)
+#Wind
+weather %>%
+  filter(AWND > 100 | WSF2 > 100 | WSF5 > 100)
+
+# Range Checks
+range(weather$DATE, na.rm = TRUE)
+
+# Categorical / attribute columns
+lapply(weather[, grep("ATTRIBUTES", colnames(weather))], unique)
+```
+
+```{r}
+# Data Cleaning (Weather Data)
+weather_clean <- weather
+
+# Removes all columns ending with _ATTRIBUTES
+weather_clean <- weather_clean %>%
+  select(-ends_with("_ATTRIBUTES"))
+
+# Handling missing values
+# Fill missing wind values with the median of each wind column (as Median is robust and less affected by outliers)
+wind_cols <- c("AWND", "WDF2", "WDF5", "WSF2", "WSF5")
+for(col in wind_cols){
+  median_val <- median(weather_clean[[col]], na.rm = TRUE)
+  weather_clean[[col]][is.na(weather_clean[[col]])] <- median_val
+}
+
+# Keeps rows with valid date and station
+weather_clean <- weather_clean %>%
+  filter(!is.na(DATE) & !is.na(STATION))
+
+# Remove unrealistic values
+weather_clean <- weather_clean %>%
+  filter(TMIN >= -30 & TMAX <= 110 & TAVG >= -30 & TAVG <= 110) %>%
+  filter(PRCP >= 0 & SNOW >= 0 & SNWD >= 0) %>%
+  filter(AWND <= 100 & WSF2 <= 100 & WSF5 <= 100)
+
+# Range check(date)
+weather_clean <- weather_clean %>%
+  filter(DATE >= as.Date("2026-01-01") & DATE <= as.Date("2026-01-31"))
+
+#Summary(cleaned weather data)
+summary(weather_clean)
+```
+
+```{r}
+# save the cleaned weather data
+write_csv(weather_clean, "data/weather_clean.csv")
+```
+
+```{r}
+# Loading cleaned data
+rides_clean <- read_csv("data/rides_clean.csv")
+weather_clean <- read_csv("data/weather_clean.csv")
+
+# creating date column in ride
+rides_clean <- rides_clean %>%
+  mutate(DATE = as.Date(pickup_datetime))
+
+# merge ride with weather
+rides_weather <- rides_clean %>%
+  left_join(weather_clean, by = "DATE")
+
+# merge checks
+dim(rides_clean)       
+dim(rides_weather)     
+sum(is.na(rides_weather$TAVG))  
+
+# Save the Merged data 
+write_csv(rides_weather, "data/rides_weather_merged.csv")
+```

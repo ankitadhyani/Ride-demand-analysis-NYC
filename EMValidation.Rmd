@@ -1,0 +1,140 @@
+---
+title: "Phase 3.2: EM_Validation"
+author: "Group 22"
+output: html_document
+---
+
+### ==============================
+### EM CLUSTER VALIDATION
+### ==============================
+
+### Purpose of this validation
+
+This file validates whether the clusters created by the EM model are meaningful demand regimes rather than arbitrary groups. The validation uses two business indicators: `high_demand` and `surge_flag`. If the EM clusters are useful, some clusters should show clearly higher proportions of high-demand or surge observations than others.
+
+```{r setup, message=FALSE, warning=FALSE, include=FALSE}
+library(dplyr)
+library(ggplot2)
+```
+
+The required libraries are loaded first. `dplyr` is used for grouping and summarising the cluster-level results, and `ggplot2` is used to visually compare the clusters.
+
+## 1. Cluster size check
+
+```{r}
+# ------------------------------
+# 1. Cluster Size Check
+# ------------------------------
+model_data_em <- read.csv("analysis_data/model_data_em.csv")
+table(model_data_em$cluster)
+```
+
+The cluster size table shows how many observations were assigned to each EM cluster. The output shows four clusters with sizes 116, 173, 114, and 310. This confirms that the EM model did not place all observations into one dominant group. Cluster 4 is the largest group, while clusters 1 and 3 are smaller but still large enough to interpret.
+
+## 2. Validation using high-demand indicator
+
+```{r}
+# ------------------------------
+# 2. Validate using high_demand
+# ------------------------------
+
+# Cross-tab
+table(model_data_em$cluster, model_data_em$high_demand)
+```
+
+The cross-tab compares each cluster with the `high_demand` flag. Cluster 3 has 22 high-demand observations out of 114 total observations, while Cluster 4 has 41 high-demand observations out of 310 total observations. Even though Cluster 4 has a higher count, Cluster 3 has the higher proportion because it is a smaller cluster.
+
+```{r}
+# Percentage within each cluster
+cluster_high_demand_check <- model_data_em %>%
+  group_by(cluster) %>%
+  summarise(
+    total_obs = n(),
+    high_demand_pct = mean(high_demand == 1, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(high_demand_pct))
+
+cluster_high_demand_check
+```
+
+The percentage table gives the correct within-cluster comparison. Cluster 3 has the highest high-demand proportion at about 19.3%. Cluster 4 follows with about 13.2%, Cluster 2 has about 6.4%, and Cluster 1 has 0%. This means Cluster 3 is the strongest high-demand cluster proportionally. Cluster 1 acts like a normal or baseline cluster because none of its observations are marked as high demand.
+
+## 3. Validation using surge flag
+
+```{r}
+# ------------------------------
+# 3. Validate using surge_flag
+# ------------------------------
+
+# Cross-tab
+table(model_data_em$cluster, model_data_em$surge_flag)
+```
+
+The surge cross-tab compares each EM cluster with normal and surge periods. Cluster 3 has 75 surge observations and 39 normal observations, which already suggests that surge is concentrated in this cluster. Cluster 1 has 116 normal observations and 0 surge observations, which makes it a clear non-surge baseline cluster.
+
+```{r}
+cluster_surge_check <- model_data_em %>%
+  group_by(cluster) %>%
+  summarise(
+    total_obs = n(),
+    surge_pct = mean(surge_flag == "Surge", na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(surge_pct))
+
+cluster_surge_check
+```
+
+The surge percentage table confirms the same pattern more clearly. Cluster 3 has the highest surge proportion at about 65.8%, followed by Cluster 2 at about 41.6% and Cluster 4 at about 36.8%. Cluster 1 has 0% surge. This shows that surge periods are not randomly spread across all clusters. Instead, surge is strongly concentrated in the EM-identified demand regimes, especially Cluster 3.
+
+## 4. Visual validation
+
+```{r}
+# ------------------------------
+# 4. Visual Validation
+# ------------------------------
+cluster_order <- c(3, 2, 4, 1)
+cluster_high_demand_check$cluster <- factor(
+  cluster_high_demand_check$cluster,
+  levels = cluster_order
+)
+
+cluster_surge_check$cluster <- factor(
+  cluster_surge_check$cluster,
+  levels = cluster_order
+)
+# High demand validation plot
+ggplot(cluster_high_demand_check,
+       aes(x = cluster, y = high_demand_pct, fill = cluster)) +
+  geom_col(alpha = 0.8) +
+  labs(
+    title = "Validation: High Demand Percentage by Cluster",
+    x = "Cluster",
+    y = "High Demand Proportion"
+  ) +
+  theme_minimal()
+```
+
+The high-demand plot visually confirms that Cluster 3 has the strongest high-demand concentration. Cluster 4 has the second-highest proportion, Cluster 2 is lower, and Cluster 1 has no high-demand observations. This supports the interpretation that the EM model is separating different demand conditions.
+
+```{r}
+# Surge validation plot
+ggplot(cluster_surge_check,
+       aes(x = cluster, y = surge_pct, fill = cluster)) +
+  geom_col(alpha = 0.8) +
+  labs(
+    title = "Validation: Surge Percentage by Cluster",
+    x = "Cluster",
+    y = "Surge Proportion"
+  ) +
+  theme_minimal()
+```
+
+The surge plot gives the strongest validation result. Cluster 3 is clearly the peak surge cluster, with about 65.8% of its observations classified as surge. Cluster 2 and Cluster 4 also contain surge periods, but at lower proportions. Cluster 1 has no surge observations, making it the cleanest normal-demand cluster.
+
+## Overall interpretation
+
+The EM clustering is meaningful because the clusters align with actual high-demand and surge indicators. Cluster 3 is identified as the peak demand and peak surge cluster. Cluster 1 is a clear baseline cluster with no high-demand or surge observations. Clusters 2 and 4 represent intermediate demand regimes.
+
+The main conclusion is that surge is not random. Surge occurs more often under specific underlying demand regimes, especially Cluster 3. Therefore, the EM model provides useful evidence that the data contains distinct demand patterns, and these clusters can be used for further regression or causal analysis.

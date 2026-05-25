@@ -1,0 +1,259 @@
+---
+title: "Phase 5: Bootstrap Confidence for Price-Demand Relationship"
+author: "Group 22"
+output: html_document
+---
+
+# 1. Research Question
+
+The final project question is:
+
+**How confident can we be about the estimated relationship between price and demand?**
+
+The previous causal inference phase estimated the relationship between average fare and hourly ride demand. This bootstrap phase measures the uncertainty around that estimate by repeatedly resampling the data and re-estimating the price effect.
+
+Because this is observational ride-share data, the bootstrap confidence intervals should be interpreted as uncertainty around an adjusted association / causal-style estimate, not as proof from a randomized experiment.
+
+```{r setup, message=FALSE, warning=FALSE, include=FALSE}
+packages <- c("tidyverse", "lubridate", "broom", "knitr", "here")
+
+for (p in packages) {
+  if (!require(p, character.only = TRUE)) {
+    install.packages(p)
+    library(p, character.only = TRUE)
+  }
+}
+
+set.seed(123)
+```
+
+# 2. Load Causal Inference Data
+
+This file uses the hourly price-demand dataset created in the causal inference phase. If that file is not available, it recreates the hourly dataset from the cleaned merged ride-weather data.
+
+```{r load-data, message=FALSE, warning=FALSE}
+causal_data_path <- here("causal_data", "baseline_hourly_price_data.csv")
+
+if (file.exists(causal_data_path)) {
+  hourly_data <- read_csv(causal_data_path, show_col_types = FALSE)
+} else {
+  rides_weather <- read_csv(here("data", "rides_weather_merged.csv"), show_col_types = FALSE)
+  
+  hourly_data <- rides_weather %>%
+    mutate(
+      pickup_datetime = ymd_hms(pickup_datetime),
+      date = as.Date(pickup_datetime),
+      hour = hour(pickup_datetime),
+      day_of_week = wday(pickup_datetime, label = TRUE),
+      is_weekend = ifelse(day_of_week %in% c("Sat", "Sun"), 1, 0),
+      rain_flag = ifelse(PRCP > 0, 1, 0),
+      snow_flag = ifelse(SNOW > 0, 1, 0)
+    ) %>%
+    group_by(date, hour) %>%
+    summarise(
+      ride_count = n(),
+      avg_fare = mean(base_passenger_fare, na.rm = TRUE),
+      avg_trip_miles = mean(trip_miles, na.rm = TRUE),
+      avg_trip_time = mean(trip_time, na.rm = TRUE),
+      TAVG = first(TAVG),
+      rain_flag = first(rain_flag),
+      snow_flag = first(snow_flag),
+      is_weekend = first(is_weekend),
+      .groups = "drop"
+    ) %>%
+    drop_na(ride_count, avg_fare, hour, is_weekend, TAVG, rain_flag, snow_flag)
+}
+
+hourly_data <- hourly_data %>%
+  drop_na(ride_count, avg_fare, hour, is_weekend, TAVG, rain_flag, snow_flag,
+          avg_trip_miles, avg_trip_time)
+
+kable(
+  hourly_data %>%
+    summarise(
+      total_hours = n(),
+      avg_hourly_demand = mean(ride_count),
+      mean_fare = mean(avg_fare),
+      sd_fare = sd(avg_fare),
+      min_fare = min(avg_fare),
+      max_fare = max(avg_fare)
+    ),
+  digits = 3,
+  caption = "Hourly Data Used for Bootstrap Analysis"
+)
+```
+
+# 3. Original Price-Demand Estimate
+
+Before bootstrapping, we fit the same adjusted price-demand model used in the causal inference phase.
+
+```{r original-model}
+original_model <- lm(
+  ride_count ~ avg_fare + hour + is_weekend + TAVG + rain_flag + snow_flag +
+    avg_trip_miles + avg_trip_time,
+  data = hourly_data
+)
+
+original_price_effect <- tidy(original_model, conf.int = TRUE) %>%
+  filter(term == "avg_fare")
+
+kable(original_price_effect, digits = 4, caption = "Original Adjusted Price Effect")
+```
+
+# 4. Bootstrap Procedure
+
+We resample the hourly dataset with replacement many times. For each bootstrap sample, we refit the adjusted price-demand model and store the coefficient of `avg_fare`.
+
+```{r bootstrap-price-effect, message=FALSE, warning=FALSE}
+B <- 1000
+n <- nrow(hourly_data)
+
+bootstrap_price_effects <- map_dfr(1:B, function(i) {
+  boot_sample <- hourly_data %>%
+    slice_sample(n = n, replace = TRUE)
+  
+  boot_model <- lm(
+    ride_count ~ avg_fare + hour + is_weekend + TAVG + rain_flag + snow_flag +
+      avg_trip_miles + avg_trip_time,
+    data = boot_sample
+  )
+  
+  tibble(
+    bootstrap_sample = i,
+    price_effect = coef(boot_model)["avg_fare"]
+  )
+})
+
+bootstrap_summary <- bootstrap_price_effects %>%
+  summarise(
+    bootstrap_mean = mean(price_effect, na.rm = TRUE),
+    bootstrap_sd = sd(price_effect, na.rm = TRUE),
+    ci_lower = quantile(price_effect, 0.025, na.rm = TRUE),
+    ci_upper = quantile(price_effect, 0.975, na.rm = TRUE),
+    percent_negative = mean(price_effect < 0, na.rm = TRUE) * 100
+  )
+
+kable(bootstrap_summary, digits = 4, caption = "Bootstrap Confidence Interval for Price Effect")
+```
+
+# 5. Bootstrap Distribution Plot
+
+```{r bootstrap-plot, message=FALSE, warning=FALSE}
+ggplot(bootstrap_price_effects, aes(x = price_effect)) +
+  geom_histogram(bins = 30, alpha = 0.7) +
+  geom_vline(xintercept = bootstrap_summary$ci_lower, linetype = "dashed") +
+  geom_vline(xintercept = bootstrap_summary$ci_upper, linetype = "dashed") +
+  geom_vline(xintercept = 0, linetype = "solid") +
+  labs(
+    title = "Bootstrap Distribution of Estimated Price Effect",
+    subtitle = "Dashed lines show the 95% bootstrap confidence interval; solid line marks zero",
+    x = "Estimated Effect of Average Fare on Hourly Ride Demand",
+    y = "Bootstrap Frequency"
+  ) +
+  theme_minimal()
+```
+
+# 6. Optional: Bootstrap EM Cluster-Specific Price Effects
+
+This section checks whether uncertainty in the price effect differs across EM demand clusters. It is optional, but useful because the causal inference phase showed that price sensitivity may vary by demand regime.
+
+```{r bootstrap-em-cluster-effects, message=FALSE, warning=FALSE}
+em_path <- here("causal_data", "em_cluster_price_data.csv")
+
+if (file.exists(em_path)) {
+  model_data_em <- read_csv(em_path, show_col_types = FALSE) %>%
+    mutate(
+      rain_flag = as.factor(rain_flag),
+      snow_flag = as.factor(snow_flag),
+      is_weekend = as.factor(is_weekend),
+      cluster = as.factor(cluster)
+    ) %>%
+    drop_na(ride_count, avg_fare, cluster, avg_trip_miles, avg_trip_time,
+            rain_flag, snow_flag, is_weekend, hour_sin, hour_cos)
+  
+  B_em <- 1000
+  n_em <- nrow(model_data_em)
+  clusters <- levels(model_data_em$cluster)
+  
+  bootstrap_cluster_effects <- map_dfr(1:B_em, function(i) {
+    boot_sample <- model_data_em %>%
+      slice_sample(n = n_em, replace = TRUE)
+    
+    boot_model <- lm(
+      ride_count ~ avg_fare * cluster +
+        avg_trip_miles + avg_trip_time +
+        rain_flag + snow_flag + is_weekend +
+        hour_sin + hour_cos,
+      data = boot_sample
+    )
+    
+    coef_values <- coef(boot_model)
+    
+    map_dfr(clusters, function(cl) {
+      if (cl == clusters[1]) {
+        slope <- coef_values["avg_fare"]
+      } else {
+        interaction_name <- paste0("avg_fare:cluster", cl)
+        slope <- coef_values["avg_fare"] + coef_values[interaction_name]
+      }
+      
+      tibble(
+        bootstrap_sample = i,
+        cluster = cl,
+        price_effect = slope
+      )
+    })
+  })
+  
+  cluster_bootstrap_summary <- bootstrap_cluster_effects %>%
+    group_by(cluster) %>%
+    summarise(
+      bootstrap_mean = mean(price_effect, na.rm = TRUE),
+      bootstrap_sd = sd(price_effect, na.rm = TRUE),
+      ci_lower = quantile(price_effect, 0.025, na.rm = TRUE),
+      ci_upper = quantile(price_effect, 0.975, na.rm = TRUE),
+      percent_negative = mean(price_effect < 0, na.rm = TRUE) * 100,
+      .groups = "drop"
+    )
+  
+  kable(cluster_bootstrap_summary, digits = 4,
+        caption = "Bootstrap Confidence Intervals for Cluster-Specific Price Effects")
+} else {
+  print("EM cluster data not found. Skipping optional cluster bootstrap section.")
+}
+```
+
+```{r bootstrap-em-plot, message=FALSE, warning=FALSE}
+if (exists("bootstrap_cluster_effects")) {
+  ggplot(bootstrap_cluster_effects, aes(x = price_effect)) +
+    geom_histogram(bins = 30, alpha = 0.7) +
+    geom_vline(xintercept = 0, linetype = "solid") +
+    facet_wrap(~ cluster, scales = "free_y") +
+    labs(
+      title = "Bootstrap Price Effect Distribution by EM Cluster",
+      x = "Estimated Fare Effect",
+      y = "Bootstrap Frequency"
+    ) +
+    theme_minimal()
+}
+```
+
+# 7. Final Interpretation
+
+The bootstrap analysis shows that the estimated relationship between average fare and hourly ride demand is consistently negative. Across 1000 bootstrap samples, the mean estimated price effect was approximately -703 rides per hour, with a 95% bootstrap confidence interval from -1213.71 to -160.51. Since this interval is entirely below zero and 99.5% of bootstrap estimates were negative, we can be reasonably confident that higher average fares are associated with lower hourly ride demand, after adjusting for time, weather, weekend status, and trip characteristics.
+
+The EM cluster-specific bootstrap results show that this relationship is not equally strong across all demand regimes. Clusters 2 and 4 show stable negative price effects, while clusters 1 and 3 have confidence intervals that include zero. This suggests that price sensitivity may depend on the type of demand period.
+
+Because the data is observational, these results should be interpreted as uncertainty around an adjusted association or causal-style estimate, not as proof from a randomized experiment.
+
+```{r save-bootstrap-results, message=FALSE, warning=FALSE}
+dir.create(here("bootstrap_data"), showWarnings = FALSE)
+
+write_csv(bootstrap_price_effects, here("bootstrap_data", "bootstrap_price_effects.csv"))
+write_csv(bootstrap_summary, here("bootstrap_data", "bootstrap_price_effect_summary.csv"))
+
+if (exists("bootstrap_cluster_effects")) {
+  write_csv(bootstrap_cluster_effects, here("bootstrap_data", "bootstrap_cluster_price_effects.csv"))
+  write_csv(cluster_bootstrap_summary, here("bootstrap_data", "bootstrap_cluster_price_effect_summary.csv"))
+}
+```
